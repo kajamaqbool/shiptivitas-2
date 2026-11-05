@@ -5,6 +5,15 @@ const app = express();
 
 app.use(express.json());
 
+// Allow requests from the React dev server (port 3000)
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', 'http://localhost:3000');
+  res.header('Access-Control-Allow-Methods', 'GET, PUT, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
+
 app.get('/', (req, res) => {
   return res.status(200).send({'message': 'SHIPTIVITY API. Read documentation to see API docs'});
 });
@@ -51,7 +60,7 @@ const validateId = (id) => {
  * @param {any} priority
  */
 const validatePriority = (priority) => {
-  if (Number.isNaN(priority)) {
+  if (Number.isNaN(priority) || priority < 1) {
     return {
       valid: false,
       messageObj: {
@@ -79,11 +88,10 @@ app.get('/api/v1/clients', (req, res) => {
         'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
       });
     }
-    const clients = db.prepare('select * from clients where status = ?').all(status);
+    const clients = db.prepare('select * from clients where status = ? order by priority').all(status);
     return res.status(200).send(clients);
   }
-  const statement = db.prepare('select * from clients');
-  const clients = statement.all();
+  const clients = db.prepare('select * from clients order by status, priority').all();
   return res.status(200).send(clients);
 });
 
@@ -95,7 +103,7 @@ app.get('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
   return res.status(200).send(db.prepare('select * from clients where id = ?').get(id));
 });
@@ -118,7 +126,7 @@ app.put('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
 
   let { status, priority } = req.body;
@@ -127,8 +135,81 @@ app.put('/api/v1/clients/:id', (req, res) => {
 
   /* ---------- Update code below ----------*/
 
+  // Validate and coerce priority
+  priority = parseInt(priority, 10);
+  const { valid: priorityValid, messageObj: priorityMsg } = validatePriority(priority);
+  if (!priorityValid) {
+    return res.status(400).send(priorityMsg);
+  }
 
+  if (status && status !== client.status) {
+    /**
+     * Cross-lane move: the card is moving to a different status.
+     *
+     * Steps:
+     *  1. Close the gap left in the old lane — decrement priorities of all
+     *     cards in the old lane that came after the moved card.
+     *  2. Make room in the new lane — increment priorities of all cards in
+     *     the new lane that sit at or below the target priority.
+     *  3. Place the moved card at its new status and priority.
+     */
 
+    // Validate new status value
+    if (status !== 'backlog' && status !== 'in-progress' && status !== 'complete') {
+      return res.status(400).send({
+        'message': 'Invalid status provided.',
+        'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
+      });
+    }
+
+    // 1. Close gap in old lane
+    db.prepare(
+      'UPDATE clients SET priority = priority - 1 WHERE status = ? AND priority > ?'
+    ).run(client.status, client.priority);
+
+    // 2. Make room in new lane
+    db.prepare(
+      'UPDATE clients SET priority = priority + 1 WHERE status = ? AND priority >= ?'
+    ).run(status, priority);
+
+    // 3. Move the card
+    db.prepare(
+      'UPDATE clients SET status = ?, priority = ? WHERE id = ?'
+    ).run(status, priority, id);
+
+  } else {
+    /**
+     * Same-lane reorder: the card stays in the same status but changes position.
+     *
+     * Steps:
+     *  - If moving down (higher priority number): shift cards between old and
+     *    new positions up by one (decrement their priority).
+     *  - If moving up (lower priority number): shift cards between new and
+     *    old positions down by one (increment their priority).
+     *  - Then set the card's own priority to the new value.
+     */
+
+    const laneStatus = client.status;
+    const oldPriority = client.priority;
+
+    if (priority > oldPriority) {
+      // Card moving down the lane — close the gap above
+      db.prepare(
+        'UPDATE clients SET priority = priority - 1 WHERE status = ? AND priority > ? AND priority <= ?'
+      ).run(laneStatus, oldPriority, priority);
+    } else if (priority < oldPriority) {
+      // Card moving up the lane — make room above
+      db.prepare(
+        'UPDATE clients SET priority = priority + 1 WHERE status = ? AND priority >= ? AND priority < ?'
+      ).run(laneStatus, priority, oldPriority);
+    }
+    // If priority === oldPriority, nothing to do
+
+    db.prepare('UPDATE clients SET priority = ? WHERE id = ?').run(priority, id);
+  }
+
+  // Return the full updated client list
+  clients = db.prepare('select * from clients order by status, priority').all();
   return res.status(200).send(clients);
 });
 
